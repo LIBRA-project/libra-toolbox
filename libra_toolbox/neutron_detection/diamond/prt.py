@@ -37,8 +37,17 @@ def load_data_from_file(filename: str | Path) -> dict:
     Returns:
         a dictionary with the following format
             {"Channel A": {"timestamps": [...], "amplitudes": [...]}, ...}
+
+    Raises:
+        ValueError: if the file was written by ROSY in histogram mode (use
+            :func:`load_histogram_data_from_file` instead)
     """
     with h5py.File(filename, "r") as ROSY_file:
+        if is_histogram_file(ROSY_file):
+            raise ValueError(
+                f"{filename} is a ROSY histogram-mode file (no event list). "
+                "Use prt.load_histogram_data_from_file instead."
+            )
 
         channels = list(ROSY_file.keys())
         print(channels)
@@ -66,6 +75,108 @@ def load_data_from_file(filename: str | Path) -> dict:
                 "amplitudes": channel_amplitudes,
             }
         return data
+
+
+def is_histogram_file(h5py_file: h5py.File) -> bool:
+    """Checks whether a ROSY h5 file was written in histogram mode.
+
+    Histogram-mode files have lower-case group names (eg. ``"channel a"``)
+    containing pre-binned ``"rate"`` and ``"spectrum"`` datasets instead of
+    an ``"Amplitude-Timestamp"`` event list.
+
+    Args:
+        h5py_file: the h5py file object
+
+    Returns:
+        True if the file is in histogram mode
+    """
+    return "active channels" in h5py_file.attrs and any(
+        isinstance(h5py_file[key], h5py.Group) and "spectrum" in h5py_file[key]
+        for key in h5py_file.keys()
+    )
+
+
+def load_histogram_data_from_file(filename: str | Path) -> dict:
+    """
+    Reads a ROSY h5 file written in histogram mode and returns, for each channel,
+    the count-rate time history and the amplitude spectrum as numpy arrays.
+
+    .. note::
+        The per-channel ``"total counts"`` attribute written by ROSY wraps around
+        at 5e7 counts, so ``"total_counts"`` is computed from the spectrum instead.
+
+    Args:
+        filename: the filename
+
+    Returns:
+        a dictionary with the following format::
+
+            {
+                "Channel A": {
+                    "time": [...],                  # rate bin times in s
+                    "counts": [...],                # counts in each rate bin
+                    "coincidence_counts": [...],    # or None if not recorded
+                    "amplitudes": [...],            # spectrum bin amplitudes in mV
+                    "energies": [...],              # ROSY energy scale in MeV
+                    "spectrum": [...],              # counts in each amplitude bin
+                    "coincidence_spectrum": [...],  # or None if not recorded
+                    "total_counts": int,
+                },
+                ...,
+                "Coincidence": {"amplitudes": [...], "counts": [...]},  # if present
+            }
+
+        Inactive channels are not included.
+    """
+    with h5py.File(filename, "r") as ROSY_file:
+        if not is_histogram_file(ROSY_file):
+            raise ValueError(
+                f"{filename} is not a ROSY histogram-mode file. "
+                "Use prt.load_data_from_file instead."
+            )
+        active_channels = ROSY_file.attrs["active channels"]
+        channel_groups = sorted(
+            key
+            for key in ROSY_file.keys()
+            if key.startswith("channel ") and isinstance(ROSY_file[key], h5py.Group)
+        )
+
+        data = {}
+        for i, group_name in enumerate(channel_groups):
+            if i < len(active_channels) and not active_channels[i]:
+                continue
+            group = ROSY_file[group_name]
+            rate = np.array(group["rate"])
+            spectrum = np.array(group["spectrum"])
+
+            channel_name = group_name.title()  # "channel a" -> "Channel A"
+            data[channel_name] = {
+                "time": rate["time [s]"],
+                "counts": rate["total counts"],
+                "coincidence_counts": (
+                    rate["coincidence counts"]
+                    if "coincidence counts" in rate.dtype.names
+                    else None
+                ),
+                "amplitudes": spectrum["amplitude [mV]"],
+                "energies": spectrum["energy [MeV]"],
+                "spectrum": spectrum["counts"],
+                "coincidence_spectrum": (
+                    spectrum["coincidence counts"]
+                    if "coincidence counts" in spectrum.dtype.names
+                    else None
+                ),
+                "total_counts": int(spectrum["counts"].sum()),
+            }
+
+        if "coincidence spectrum" in ROSY_file:
+            coincidence = np.array(ROSY_file["coincidence spectrum"])
+            data["Coincidence"] = {
+                "amplitudes": coincidence["amplitude [mV]"],
+                "counts": coincidence["counts"],
+            }
+
+    return data
 
 
 def get_count_rate(

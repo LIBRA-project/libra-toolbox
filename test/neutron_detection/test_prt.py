@@ -893,3 +893,115 @@ def test_calculate_coincidence(
     result = {col: result_df[col].tolist() for col in result_df.columns}
 
     assert result == expected
+
+
+@pytest.fixture
+def h5_histogram_file(tmpdir):
+    """Fixture to create a ROSY histogram-mode HDF5 file for testing.
+
+    Channels a-c record coincidence counts, channel d does not, and channel b is
+    inactive. The "total counts" attribute of channel a is wrapped at 5e7 as ROSY does.
+    """
+    filename = tmpdir + "/test_histogram_file.h5"
+    rng = np.random.default_rng(42)
+    n_time, n_bins = 50, 64
+    channels = {}
+
+    with h5py.File(filename, "w") as f:
+        f.attrs["active channels"] = [True, False, True, True]
+        f.attrs["duration [s]"] = float(n_time)
+
+        for name, has_coincidence in [("a", True), ("b", True), ("c", True), ("d", False)]:
+            rate_fields = [("time [s]", float), ("total counts", np.int64)]
+            spectrum_fields = [
+                ("amplitude [mV]", float),
+                ("energy [MeV]", float),
+                ("counts", np.int64),
+            ]
+            if has_coincidence:
+                rate_fields.append(("coincidence counts", np.int64))
+                spectrum_fields.append(("coincidence counts", np.int64))
+
+            rate = np.zeros(n_time, dtype=rate_fields)
+            rate["time [s]"] = np.arange(1, n_time + 1)
+            rate["total counts"] = rng.integers(0, 1000, n_time)
+
+            spectrum = np.zeros(n_bins, dtype=spectrum_fields)
+            spectrum["amplitude [mV]"] = np.arange(n_bins) * 0.25
+            spectrum["energy [MeV]"] = spectrum["amplitude [mV]"] * 0.01
+            spectrum["counts"] = rng.integers(0, 1000, n_bins)
+            if name == "a":
+                spectrum["counts"][0] = 60_000_000  # exceeds the 5e7 wrap
+
+            group = f.create_group(f"channel {name}")
+            group.attrs["total counts"] = int(spectrum["counts"].sum()) % 50_000_000
+            group.create_dataset("rate", data=rate)
+            group.create_dataset("spectrum", data=spectrum)
+            channels[name] = (rate, spectrum)
+
+        coincidence = np.zeros(
+            2 * n_bins, dtype=[("amplitude [mV]", float), ("counts", np.int64)]
+        )
+        coincidence["amplitude [mV]"] = np.arange(2 * n_bins) * 0.375
+        coincidence["counts"] = rng.integers(0, 5, 2 * n_bins)
+        f.create_dataset("coincidence spectrum", data=coincidence)
+
+    return filename, channels, coincidence
+
+
+def test_is_histogram_file(h5_file_with_data, h5_histogram_file):
+    """Histogram-mode and event-list files are told apart."""
+    with h5py.File(h5_histogram_file[0], "r") as f:
+        assert prt.is_histogram_file(f)
+    with h5py.File(h5_file_with_data[0], "r") as f:
+        assert not prt.is_histogram_file(f)
+
+
+def test_load_histogram_data_from_file(h5_histogram_file):
+    """Rate and spectrum arrays are returned per active channel."""
+    filename, channels, coincidence = h5_histogram_file
+
+    data = prt.load_histogram_data_from_file(filename)
+
+    assert set(data) == {"Channel A", "Channel C", "Channel D", "Coincidence"}
+    for name in ["a", "c", "d"]:
+        rate, spectrum = channels[name]
+        ch = data[f"Channel {name.upper()}"]
+        assert np.array_equal(ch["time"], rate["time [s]"])
+        assert np.array_equal(ch["counts"], rate["total counts"])
+        assert np.array_equal(ch["amplitudes"], spectrum["amplitude [mV]"])
+        assert np.array_equal(ch["energies"], spectrum["energy [MeV]"])
+        assert np.array_equal(ch["spectrum"], spectrum["counts"])
+        assert ch["total_counts"] == spectrum["counts"].sum()
+
+    assert np.array_equal(
+        data["Channel A"]["coincidence_counts"], channels["a"][0]["coincidence counts"]
+    )
+    assert data["Channel D"]["coincidence_counts"] is None
+    assert data["Channel D"]["coincidence_spectrum"] is None
+    assert np.array_equal(data["Coincidence"]["counts"], coincidence["counts"])
+
+
+def test_load_histogram_total_counts_not_wrapped(h5_histogram_file):
+    """total_counts comes from the spectrum, not the wrapped ROSY attribute."""
+    filename, channels, _ = h5_histogram_file
+
+    data = prt.load_histogram_data_from_file(filename)
+
+    expected = int(channels["a"][1]["counts"].sum())
+    assert expected > 50_000_000
+    assert data["Channel A"]["total_counts"] == expected
+    with h5py.File(filename, "r") as f:
+        assert f["channel a"].attrs["total counts"] != expected
+
+
+def test_load_data_from_file_rejects_histogram_file(h5_histogram_file):
+    """The event-list loader raises a helpful error on histogram-mode files."""
+    with pytest.raises(ValueError, match="load_histogram_data_from_file"):
+        prt.load_data_from_file(h5_histogram_file[0])
+
+
+def test_load_histogram_data_rejects_event_list_file(h5_file_with_data):
+    """The histogram loader raises a helpful error on event-list files."""
+    with pytest.raises(ValueError, match="load_data_from_file"):
+        prt.load_histogram_data_from_file(h5_file_with_data[0])

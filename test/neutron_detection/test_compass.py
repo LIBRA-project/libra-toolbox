@@ -17,6 +17,7 @@ from pathlib import Path
 import datetime
 import h5py
 import json
+from scipy.stats import norm
 
 this_file_path = Path(__file__).parent
 
@@ -505,8 +506,9 @@ def test_check_source_expected_activity(n_half_lives, activity_date):
     assert np.isclose(computed_activity, expected_activity, rtol=1e-2)
 
 
+@pytest.mark.parametrize("calibration_slope", [0.5, 1.0])
 @pytest.mark.parametrize("expected_efficiency", [1e-2, 0.5, 1])
-def test_check_source_detection_efficiency(expected_efficiency):
+def test_check_source_detection_efficiency(expected_efficiency, calibration_slope):
     """
     Test the detection efficiency of a check source measurement.
     Generates a test case with a known detection efficiency and checks that the
@@ -516,6 +518,8 @@ def test_check_source_detection_efficiency(expected_efficiency):
     We generate some events with a normal distribution centered on the energy of the source.
     The number of events is given by the expected efficiency, the activity of the source,
     the measurement time, and the number of half-lives passed since the activity date.
+
+    The efficiency should not depend on the slope of the energy calibration (keV/channel).
     """
     # BUILD
 
@@ -557,6 +561,8 @@ def test_check_source_detection_efficiency(expected_efficiency):
         scale=20,
         size=int(nb_events_measured),
     )
+    # the detector records channels
+    energy_events /= calibration_slope
     # make sure the min and max are in the range of the detector
     energy_events[0] = 1
     energy_events[-1] = 3000
@@ -583,7 +589,7 @@ def test_check_source_detection_efficiency(expected_efficiency):
     # RUN
     computed_efficiency = measurement.compute_detection_efficiency(
         background_measurement,
-        calibration_coeffs=[1.0, 0.0],  # assume perfect calibration
+        calibration_coeffs=[calibration_slope, 0.0],
         channel_nb=1,
     )
 
@@ -751,6 +757,45 @@ def test_get_multipeak_area_single_peak(summing_method: str):
     assert np.isclose(areas[0], expected_area, rtol=1e-2)
 
 
+@pytest.mark.parametrize(
+    "calibration_coeffs",
+    [
+        [0.5, 0.0],
+        [1.0, 0.0],
+        [2.0, 0.0],
+        [1e-4, 0.5, 3.0],  # bin width varies with the energy
+    ],
+)
+@pytest.mark.parametrize("summing_method", ["sum_gaussian", "sum_histogram"])
+def test_get_multipeak_area_exact_counts(summing_method: str, calibration_coeffs):
+    """
+    Compare the area to the exact number of counts of a gaussian peak within 3 sigma,
+    on top of a linear background. The histogram is built without random sampling.
+    """
+    # BUILD
+    energy = 1000
+    sigma = 30
+    nb_counts = 60000
+    bin_edges = np.polyval(calibration_coeffs, np.arange(4097))
+    bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
+
+    peak = nb_counts * np.diff(norm.cdf(bin_edges, loc=energy, scale=sigma))
+    background = 500 - 0.1 * bin_centers
+
+    # RUN
+    areas = compass.get_multipeak_area(
+        peak + background,
+        bin_edges,
+        peak_ergs=[energy],
+        search_width=300,
+        summing_method=summing_method,
+    )
+
+    # TEST
+    expected_area = nb_counts * (norm.cdf(3) - norm.cdf(-3))
+    assert np.isclose(areas[0], expected_area, rtol=1e-3)
+
+
 @pytest.mark.parametrize("summing_method", ["sum_gaussian", "sum_histogram"])
 def test_get_multipeak_area_two_separated_peaks(summing_method: str):
     """
@@ -903,6 +948,7 @@ def test_get_gamma_emitted_uses_custom_or_polynomial_efficiency(
     assert np.isclose(gammas_emitted[0], expected)
 
 
+@pytest.mark.parametrize("calibration_slope", [0.5, 1.0])
 @pytest.mark.parametrize(
     "efficiency, summing_method",
     [
@@ -914,7 +960,9 @@ def test_get_gamma_emitted_uses_custom_or_polynomial_efficiency(
         (0.1, "sum_histogram"),
     ],
 )
-def test_get_gamma_emitted(efficiency: float, summing_method: str):
+def test_get_gamma_emitted(
+    efficiency: float, summing_method: str, calibration_slope: float
+):
     # BUILD
     nuclide_reactant = Nuclide(name="TestNuclide", atomic_mass=200)
     activated_nuclide = Nuclide(
@@ -950,6 +998,7 @@ def test_get_gamma_emitted(efficiency: float, summing_method: str):
     energy_events = np.random.normal(
         loc=activated_nuclide.energy[0], scale=30, size=int(nb_counts)
     )
+    energy_events /= calibration_slope  # the detector records channels
     time_events = np.random.uniform(0, 100, size=energy_events.size)
     measurement.get_detector(3).events = np.column_stack((time_events, energy_events))
 
@@ -963,16 +1012,18 @@ def test_get_gamma_emitted(efficiency: float, summing_method: str):
     gammas_emmitted = measurement.get_gamma_emitted(
         background_measurement=background_measurement,
         efficiency_coeffs=np.array([0.0, efficiency]),  # assume perfect efficiency
-        calibration_coeffs=np.array([1.0, 0.0]),  # assume perfect calibration
+        calibration_coeffs=np.array([calibration_slope, 0.0]),
         channel_nb=3,
         search_width=300,
         summing_method=summing_method,
     )
-    computed_value = gammas_emmitted[0]
+    computed_value, computed_err = gammas_emmitted
 
     # TEST
     expected_value = nb_counts / efficiency
     assert np.isclose(computed_value, expected_value, rtol=1e-2)
+    expected_err = np.sqrt(nb_counts) / efficiency
+    assert np.isclose(computed_err, expected_err, rtol=1e-2)
 
 
 @pytest.mark.parametrize("distance", [1.0, 5.0, 10.0])

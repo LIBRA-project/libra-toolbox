@@ -1035,6 +1035,23 @@ def get_multipeak_area(
     summing_method='sum_gaussian',
     ax=None,
 ) -> List[float]:
+    """
+    Computes the net number of counts under each peak, i.e. with the fitted linear
+    background removed. The result is a number of counts whatever the width of the
+    bins, so it does not depend on the slope of the energy calibration.
+
+    Args:
+        hist: number of counts in each bin
+        bins: bin edges, in keV
+        peak_ergs: energies of the peaks, in keV
+        search_width: the search width for the peak fitting, in keV
+        threshold_overlap: peaks further apart than this (in keV) are fitted separately
+        summing_method: 'sum_gaussian' to sum the fitted gaussian or 'sum_histogram'
+            to sum the histogram, over +/- 3 sigma around the peak
+
+    Returns:
+        the number of counts under each peak
+    """
     
     print(peak_ergs)
 
@@ -1082,22 +1099,14 @@ def get_multipeak_area(
         all_peak_params += [peak_params]
 
         if summing_method == 'sum_gaussian':
-            gross_area = np.trapezoid(
-                gauss(xvals[peak_start:peak_end], *peak_params),
-                x=xvals[peak_start:peak_end],
-            )
+            counts = gauss(xvals[peak_start:peak_end], *peak_params)
         elif summing_method == 'sum_histogram':
-            gross_area = np.sum(
-                (
-                    hist[peak_start:peak_end]
-                    * np.diff(bins[peak_start:peak_end+1])
-            ))
-        # Cut off trapezoidal area due to compton scattering and noise
-        trap_cutoff_area = np.trapezoid(
-            parameters[0] + parameters[1] * xvals[peak_start:peak_end],
-            x=xvals[peak_start:peak_end],
-        )
-        area = gross_area - trap_cutoff_area
+            counts = hist[peak_start:peak_end]
+        # Linear background due to compton scattering and noise
+        linear_background = parameters[0] + parameters[1] * xvals[peak_start:peak_end]
+        # hist, and the gaussian fitted to it, are in counts per bin: sum over the bins
+        # rather than integrate over the energy, which would give counts * keV
+        area = np.sum(counts - linear_background)
 
         areas += [area]
 
